@@ -55,7 +55,7 @@ class FireControl:
         if self.ready and armed:
             self.state, self.reason = "FIRE", f"FIRING  ERR {err_deg:.1f} DEG"
         elif self.ready:
-            self.state, self.reason = "LOCK", "WOULD FIRE - SAFE, NOT ARMED (L)"
+            self.state, self.reason = "LOCK", "WOULD FIRE - SAFE (L = LIVE)"
         else:
             self.state = "LOCK"
             why = [f"HOLD {min(self.hold_ms, self.hold_ms_need):.0f} / {self.hold_ms_need} MS"]
@@ -160,7 +160,9 @@ def draw(frame, st, out_w=1280):
 
     # -- top-left status
     _text(img, f"{st.get('mode', '').upper()}  {st.get('tracker', '') or '-'}  {st.get('fps', 0):.0f} FPS", (32 * u, 92 * u), ts, WHITE)
-    _text(img, "ARMED" if armed else "SAFE", (32 * u, 114 * u), ts, FIRE if armed else DIM)
+    w_, _ = _text(img, "LIVE" if armed else "SAFE", (32 * u, 114 * u), ts, FIRE if armed else DIM)
+    if st.get("sweep"):
+        _text(img, "SWEEP", (32 * u + w_ + 14 * u, 114 * u), ts, WHITE)
     if st.get("recording"):
         cv2.circle(img, (int(32 * u + 6 * u), int(132 * u)), int(5 * u), (60, 60, 255), -1, cv2.LINE_AA)
         _text(img, "REC", (32 * u + 16 * u, 137 * u), ts, (60, 60, 255))

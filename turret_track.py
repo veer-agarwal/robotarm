@@ -17,6 +17,7 @@ Modes (F cycles):
            frame, so it needs --port. Set --hfov (or --dfov) to your lens.
 
 Keys:  C  click a new target (draw a box, Enter)    X  drop the target    M  next mode
+       L  LIVE / SAFE (LIVE fires by itself when locked)   S  sweep on/off: pans side to side, camera 20 deg up, until it finds a drone
        F  single shot (--blaster): revs, fires ONE dart once spun up and on target, no need to arm with L
        R  start/stop recording raw video to recordings\\  (for drone clips -> turret_label.py)
        L  arm/disarm the laser. It fires only in the FIRE state: locked 150 ms, aim error under 0.5 deg,
@@ -126,6 +127,7 @@ class Servos:
         self.bus.close()
 
 
+SWEEP_PAN, SWEEP_TILT, SWEEP_RATE, SWEEP_PAUSE = 60.0, 20.0, 30.0, 1.0   # sweep: +-deg pan, deg up, deg/s, s wait
 SHOT_TIME, SHOT_WAIT = 0.15, 3.0     # single shot (F): pusher on-time for one dart; give up if no lock within this
 SPINUP, REV_HOLD = 0.3, 0.6          # blaster: flywheel spin-up before the pusher runs; keep spinning after a burst
 def dart_time(rng, v0, k):
@@ -245,6 +247,8 @@ def main():
                     help="drone width the range estimate assumes, metres: raise if the HUD range reads short, lower if long")
     ap.add_argument("--mask", help="ignore part of the picture, fractions x0,y0,x1,y1 (e.g. the laser block: 0.4,0.85,0.6,1)")
     ap.add_argument("--blaster", action="store_true", help="the --nano ESP32 also drives the rev/fire relays")
+    ap.add_argument("--live", action="store_true", help="start LIVE (same as pressing L): fires by itself when locked")
+    ap.add_argument("--sweep", action="store_true", help="start sweeping (same as pressing S) while no drone is found")
     ap.add_argument("--shot-time", type=float, default=SHOT_TIME,
                     help="F single shot: pusher on-time, s. Two darts come out -> lower it; none or a half push -> raise it")
     ap.add_argument("--log", action="store_true", help="predict mode: write recordings/track_log_<time>.csv for tuning")
@@ -285,7 +289,8 @@ def main():
     # Directions, checked from a predict-mode log (Nov 10): pan servo + turns the camera RIGHT, tilt servo + turns it UP.
     # (The old -1 for pan made predict mode chase its own tail: turning toward the target moved it further away.)
     pan = tilt = 0.0; pan_sign, tilt_sign = 1.0, -1.0
-    mode, armed, writer, exposure = a.mode, False, None, a.exposure
+    mode, armed, writer, exposure = a.mode, a.live, None, a.exposure
+    sweep, sweep_dir, lost_t, t_loop = a.sweep, 1.0, 0.0, time.perf_counter()   # S: sweep while searching
     t_prev, fps_est = time.time(), 0.0
     import turret_hud
     fc = turret_hud.FireControl(); seen = 0             # fire rule; frames in a row with the target actually seen
@@ -362,7 +367,7 @@ def main():
                 if goal is not None:
                     goal = (goal[0] + corr_p, goal[1] + corr_t)
                 if goal is None:
-                    aim = None
+                    aim = None; lost_t = time.perf_counter()
                 else:
                     pan = float(np.clip(-pan_sign * goal[0], *LIMITS[PAN_ID]))
                     tilt = float(np.clip(-tilt_sign * goal[1], *LIMITS[TILT_ID]))
@@ -403,6 +408,19 @@ def main():
                     hud["box"] = box; tracking = True; found_now = True
                     if mode == "follow":                      # aim error is only known when the camera rides along
                         hud["err"] = math.hypot(ex, ey)
+            # S = sweep: no drone, so pan side to side with the camera tilted up until the detector finds one.
+            # Waits SWEEP_PAUSE s after losing a target so it can pick the same drone back up where it was.
+            t_now_loop = time.perf_counter(); dt_loop = min(0.1, t_now_loop - t_loop); t_loop = t_now_loop
+            if (sweep and servos and mode == "predict" and aim is None and det is not None
+                    and t_now_loop - lost_t > SWEEP_PAUSE):
+                lo, hi = LIMITS[PAN_ID]
+                p_lo, p_hi = max(lo + 3, -SWEEP_PAN), min(hi - 3, SWEEP_PAN)
+                pan += sweep_dir * SWEEP_RATE * dt_loop
+                if pan >= p_hi: pan, sweep_dir = p_hi, -1.0
+                elif pan <= p_lo: pan, sweep_dir = p_lo, 1.0
+                t_lo, t_hi = LIMITS[TILT_ID]
+                tilt = float(np.clip(SWEEP_TILT, t_lo + 1, t_hi - 1))   # tilt servo + = camera up
+                servos.goto(pan, tilt)
             seen = seen + 1 if tracking and found_now else 0
             steady = seen >= 6                             # seen in 6 frames straight (~50 ms at 120 fps)
 
@@ -411,10 +429,13 @@ def main():
                 size = aim.size_px() if (mode == "predict" and aim is not None) else max(hud["box"][2], hud["box"][3])
                 half = math.degrees(math.atan(size / 2 / lens.f))
             state = fc.update(tracking, hud["err"], steady, armed, half)
-            if laser: laser.set(state == "FIRE", blaster_fire=(state == "FIRE" and armed), shot_ok=fc.ready)
+            # laser: with --blaster it's the aiming dot, on whenever a drone is tracked; laser-only mode keeps the old
+            # rule (on only in FIRE, i.e. armed + locked)
+            laser_on = (state != "SEARCH") if a.blaster else (state == "FIRE")
+            if laser: laser.set(laser_on, blaster_fire=(state == "FIRE" and armed), shot_ok=fc.ready)
 
             # HUD (drawn on a scaled copy; recordings stay clean)
-            hud.update(state=state, reason=fc.reason, hold_ms=fc.hold_ms, armed=armed, pan=pan, tilt=tilt, fps=fps_est,
+            hud.update(state=state, reason=fc.reason, hold_ms=fc.hold_ms, armed=armed, sweep=sweep, pan=pan, tilt=tilt, fps=fps_est,
                        tracker=tname.replace("predictive ", "").split(",")[0].strip("()").upper() if tname else "",
                        mode=mode, recording=writer is not None)
             if det is not None:
@@ -454,7 +475,11 @@ def main():
                           " start with --mode predict for ACC 254")
             elif k == ord("p"): pan_sign = -pan_sign
             elif k == ord("t"): tilt_sign = -tilt_sign
-            elif k == ord("l"): armed = not armed
+            elif k == ord("l"):
+                armed = not armed; print("LIVE: fires by itself when locked" if armed else "SAFE")
+            elif k == ord("s"):
+                sweep = not sweep; print("sweep ON" if sweep else "sweep OFF")
+                if not sweep and servos and aim is None: pan, tilt = 0.0, 0.0; servos.goto(0, 0)
             elif k in (ord("e"), ord("E")):
                 exposure += -1 if k == ord("e") else 1
                 cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25); cap.set(cv2.CAP_PROP_EXPOSURE, exposure)
